@@ -1,7 +1,7 @@
 {
   "schema": "cli.schema.v1",
   "tool": "lmconn",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "policy": {
     "dryrun": false,
     "readonly": false
@@ -752,6 +752,190 @@
           "occurs": "?",
           "default": 5000,
           "description": "Timeout in milliseconds"
+        }
+      ]
+    },
+    {
+      "name": "postgres_ping",
+      "access": "read",
+      "description": "Check a PostgreSQL connection",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "Credential-store service handle"
+        },
+        {
+          "name": "host",
+          "type": "string",
+          "occurs": "?",
+          "description": "PostgreSQL host override"
+        },
+        {
+          "name": "port",
+          "type": "number",
+          "occurs": "?",
+          "description": "PostgreSQL port override"
+        },
+        {
+          "name": "database",
+          "type": "string",
+          "occurs": "?",
+          "description": "Database override"
+        },
+        {
+          "name": "timeout",
+          "type": "number",
+          "occurs": "?",
+          "default": 10000,
+          "description": "Timeout in milliseconds"
+        }
+      ]
+    },
+    {
+      "name": "postgres_query",
+      "access": "write",
+      "description": "Execute SQL and return rows",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "Credential-store service handle"
+        },
+        {
+          "name": "host",
+          "type": "string",
+          "occurs": "?",
+          "description": "PostgreSQL host override"
+        },
+        {
+          "name": "port",
+          "type": "number",
+          "occurs": "?",
+          "description": "PostgreSQL port override"
+        },
+        {
+          "name": "database",
+          "type": "string",
+          "occurs": "?",
+          "description": "Database override"
+        },
+        {
+          "name": "timeout",
+          "type": "number",
+          "occurs": "?",
+          "default": 10000,
+          "description": "Timeout in milliseconds"
+        },
+        {
+          "name": "sql",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "SQL statement"
+        }
+      ]
+    },
+    {
+      "name": "postgres_sql_file",
+      "access": "write",
+      "description": "Execute SQL from a file",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "Credential-store service handle"
+        },
+        {
+          "name": "host",
+          "type": "string",
+          "occurs": "?",
+          "description": "PostgreSQL host override"
+        },
+        {
+          "name": "port",
+          "type": "number",
+          "occurs": "?",
+          "description": "PostgreSQL port override"
+        },
+        {
+          "name": "database",
+          "type": "string",
+          "occurs": "?",
+          "description": "Database override"
+        },
+        {
+          "name": "timeout",
+          "type": "number",
+          "occurs": "?",
+          "default": 10000,
+          "description": "Timeout in milliseconds"
+        },
+        {
+          "name": "file",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "SQL file path"
+        }
+      ]
+    },
+    {
+      "name": "postgres_copy",
+      "access": "write",
+      "description": "COPY FROM STDIN CSV file",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "Credential-store service handle"
+        },
+        {
+          "name": "host",
+          "type": "string",
+          "occurs": "?",
+          "description": "PostgreSQL host override"
+        },
+        {
+          "name": "port",
+          "type": "number",
+          "occurs": "?",
+          "description": "PostgreSQL port override"
+        },
+        {
+          "name": "database",
+          "type": "string",
+          "occurs": "?",
+          "description": "Database override"
+        },
+        {
+          "name": "timeout",
+          "type": "number",
+          "occurs": "?",
+          "default": 10000,
+          "description": "Timeout in milliseconds"
+        },
+        {
+          "name": "table",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "Destination table or COPY target"
+        },
+        {
+          "name": "file",
+          "type": "string",
+          "occurs": "1",
+          "positional": true,
+          "description": "CSV file path"
         }
       ]
     },

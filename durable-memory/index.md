@@ -9,3 +9,4 @@
 - [oauth2-mock-idp-2026-10-28.md](oauth2-mock-idp-2026-10-28.md): `scripts/mock-idp.js`, the strict mock identity provider used as the OAuth2 test oracle.
 - [lmmock-migration-2026-10-29.md](lmmock-migration-2026-10-29.md): HTTP, LLM and strict OAuth providers moved to lmmock fixtures.
 - [encryption-at-rest-2026-11-18.md](encryption-at-rest-2026-11-18.md): encryption at rest (v0.3.0): the store key, decisions and review rounds.
+- [postgres-connector-2026-11-22.md](postgres-connector-2026-11-22.md): Native PostgreSQL SCRAM/query/COPY connector with encrypted service-handle credentials and exact string result values.

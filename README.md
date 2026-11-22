@@ -155,6 +155,25 @@ Token resolution, reported as `auth`: `store` (`cred set github api_key`),
 `env:GITHUB_TOKEN` or `env:GH_TOKEN`, `gh` (`gh auth token`), else
 `anonymous` (rate limited). Read-only: no write endpoint is exposed.
 
+### postgres
+
+The native PostgreSQL connector uses Node built-ins, SCRAM-SHA-256, and the
+encrypted credential store; it adds no npm database driver. Store `username`,
+`password`, `host`, `port`, and `database` under a service handle. Passwords
+should enter through `cred set SERVICE password --stdin`.
+
+| Command | Does |
+|---|---|
+| `postgres ping SERVICE` | authenticate and check reachability |
+| `postgres query SERVICE SQL` | execute SQL; multiple result sets remain distinct |
+| `postgres sql-file SERVICE FILE` | execute a SQL script |
+| `postgres copy SERVICE TABLE FILE` | stream CSV through COPY FROM STDIN, NULL `\N` |
+
+Numeric/bigint replies remain exact strings and SQL NULL is JSON null. COPY
+uses bounded 64 KiB chunks; `--timeout MS` can be increased for large loads.
+Use loopback or an SSH-forwarded endpoint; direct TLS is not implemented.
+See [PostgreSQL connector details](docs/postgres.md).
+
 ### valkey & ldap
 
 | Command | Does |

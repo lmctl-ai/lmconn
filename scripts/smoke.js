@@ -41,6 +41,11 @@ const ops = r.envelope?.operations ?? (() => { try { return JSON.parse(r.stdout)
 check(`--cli-schema lists ${expectedSchema.operations.length} operations`, r.status === 0 && Array.isArray(ops) && ops.length === expectedSchema.operations.length,
   `got ${ops?.length}`);
 const opNames = new Set((ops ?? []).map((o) => o.name));
+check('--cli-schema lists PostgreSQL connector ops',
+  ['postgres_ping', 'postgres_query', 'postgres_sql_file', 'postgres_copy'].every((name) => opNames.has(name)));
+r = run(['postgres', 'ping', 'smoke-missing-postgres']);
+check('postgres missing credentials fails without a network call',
+  r.status === 1 && r.envelope?.error?.code === 'MISSING_CREDENTIAL', r.stdout.slice(0, 200));
 check('--cli-schema lists OAuth, LDAP, SAML and import ops', ['oauth_authorize', 'oauth_refresh', 'oauth_status', 'oauth_device', 'oauth_list', 'cred_oauth_store', 'cred_store', 'cred_encrypt_existing', 'key_rotate', 'key_backup', 'ldap_ping', 'ldap_bind', 'ldap_whoami', 'ldap_search', 'ldap_compare', 'saml_ping', 'saml_assertion', 'saml_verify'].every((n) => opNames.has(n)),
   `names=${[...opNames].filter((n) => n.startsWith('ldap_') || n.startsWith('saml_')).join(',') || 'none'}`);
 
