@@ -12,3 +12,10 @@ lmconn postgres copy my-db events events.csv
 ```
 
 Rows are objects keyed by PostgreSQL column name. All non-null values, including numeric and bigint values, remain strings; SQL `NULL` is JSON `null`.
+
+Multiple comma-separated hosts and ports may be supplied. The first host that matches `--target-session-attrs` is used; `read-write` skips read-only replicas and fails instead of silently writing to one. `prefer-standby` falls back to a primary only when no standby is reachable.
+
+```sh
+lmconn postgres query my-db "update jobs set state='done' where id=$1" \
+  --host 10.0.0.11,10.0.0.12 --port 5433,5433 --target-session-attrs read-write
+```

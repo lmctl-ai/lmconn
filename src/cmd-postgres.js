@@ -17,6 +17,7 @@ function baseParams() { return [
   { name: 'host', type: 'string', occurs: '?', description: 'PostgreSQL host override' },
   { name: 'port', type: 'number', occurs: '?', description: 'PostgreSQL port override' },
   { name: 'database', type: 'string', occurs: '?', description: 'Database override' },
+  { name: 'target_session_attrs', type: 'string', occurs: '?', description: 'any, read-write, read-only, primary, standby, or prefer-standby' },
   { name: 'timeout', type: 'number', occurs: '?', default: 10000, description: 'Timeout in milliseconds' },
 ]; }
 
@@ -34,14 +35,69 @@ function readCString(buf, at) { const end = buf.indexOf(0, at); return [buf.toSt
 function parseError(body) { let p = 0, fields = {}; while (p < body.length && body[p]) { const k = String.fromCharCode(body[p++]); const [v, n] = readCString(body, p); fields[k] = v; p = n; } return err('POSTGRES_ERROR', fields.M || fields.S || 'PostgreSQL error'); }
 
 class PgConnection {
-  constructor(cfg) { this.cfg = cfg; this.socket = null; this.buffer = Buffer.alloc(0); this.waiters = []; this.closed = false; }
-  async connect() {
-    this.socket = await new Promise((resolve, reject) => { const s = net.createConnection({ host: this.cfg.host, port: this.cfg.port }); const timer = setTimeout(() => { s.destroy(); reject(err('TIMEOUT', 'PostgreSQL connection timed out')); }, this.cfg.timeout); s.once('connect', () => { clearTimeout(timer); resolve(s); }); s.once('error', e => { clearTimeout(timer); reject(err('NETWORK', `PostgreSQL connection failed: ${e.message}`)); }); });
-    this.socket.on('data', c => { this.buffer = Buffer.concat([this.buffer, c]); this.drain(); });
-    this.socket.on('error', e => this.rejectAll(err('NETWORK', `PostgreSQL connection failed: ${e.message}`)));
-    this.socket.on('close', () => { this.closed = true; this.rejectAll(err('NETWORK', 'PostgreSQL connection closed')); });
-    this.socket.write(startup({ user: this.cfg.user, database: this.cfg.database, application_name: 'lmconn' }));
+  constructor(cfg) {
+    this.cfg = { ...cfg, timeout: Number(cfg.timeout) || 10000 };
+    this.hosts = cfg.hosts && cfg.hosts.length ? cfg.hosts : [cfg.host || '127.0.0.1'];
+    this.ports = cfg.ports && cfg.ports.length ? cfg.ports : [cfg.port || 5432];
+    this.targetSessionAttrs = cfg.targetSessionAttrs || cfg.target_session_attrs || 'any';
+    this.socket = null; this.buffer = Buffer.alloc(0); this.waiters = []; this.closed = false;
+  }
+  async open(host, port) {
+    this.socket?.destroy();
+    this.socket = null; this.buffer = Buffer.alloc(0); this.waiters = []; this.closed = false;
+    const socket = await new Promise((resolve, reject) => { const s = net.createConnection({ host, port }); const timer = setTimeout(() => { s.destroy(); reject(err('TIMEOUT', 'PostgreSQL connection timed out')); }, this.cfg.timeout); s.once('connect', () => { clearTimeout(timer); resolve(s); }); s.once('error', e => { clearTimeout(timer); reject(err('NETWORK', `PostgreSQL connection failed: ${e.message}`)); }); });
+    this.socket = socket;
+    socket.on('data', c => { if (this.socket !== socket) return; this.buffer = Buffer.concat([this.buffer, c]); this.drain(); });
+    socket.on('error', e => { if (this.socket !== socket) return; this.rejectAll(err('NETWORK', `PostgreSQL connection failed: ${e.message}`)); });
+    socket.on('close', () => { if (this.socket !== socket) return; this.closed = true; this.rejectAll(err('NETWORK', 'PostgreSQL connection closed')); });
+    socket.write(startup({ user: this.cfg.user, database: this.cfg.database, application_name: 'lmconn' }));
     for (;;) { const p = await this.next(); if (p.type === 82) { const code = p.body.readInt32BE(0); if (code === 0) continue; if (code === 10) { await this.sasl(p.body.subarray(4)); continue; } throw err('AUTH_ERROR', `Unsupported PostgreSQL authentication method ${code}`); } if (p.type === 90) return this; if (p.type === 69) throw parseError(p.body); }
+  }
+  async connect() {
+    const ports = this.hosts.map((_, i) => this.ports[i] ?? this.ports[0]);
+    let lastError = null;
+    let fallback = null;
+    for (let i = 0; i < this.hosts.length; i++) {
+      const host = this.hosts[i], port = ports[i];
+      try {
+        await this.open(host, port);
+        if (this.targetSessionAttrs === 'any') { this.cfg.host = host; this.cfg.port = port; return this; }
+        const attrs = await this.sessionAttributes();
+        if (this.targetSessionAttrs === 'prefer-standby') {
+          if (String(attrs.in_recovery || '').toLowerCase() === 't') { this.cfg.host = host; this.cfg.port = port; return this; }
+          if (fallback === null) fallback = [host, port];
+          await this.close();
+          continue;
+        }
+        if (this.matches(attrs)) { this.cfg.host = host; this.cfg.port = port; return this; }
+        await this.close();
+      } catch (e) {
+        lastError = e;
+        await this.close().catch(() => {});
+      }
+    }
+    if (this.targetSessionAttrs === 'prefer-standby' && fallback !== null) {
+      await this.open(fallback[0], fallback[1]);
+      this.cfg.host = fallback[0]; this.cfg.port = fallback[1];
+      return this;
+    }
+    throw lastError || err('NO_SUITABLE_SERVER', `no PostgreSQL host matched target_session_attrs=${this.targetSessionAttrs}`);
+  }
+  async sessionAttributes() {
+    const r = await this.query("SELECT pg_is_in_recovery() AS in_recovery, current_setting('transaction_read_only') AS read_only");
+    return r.rows[0] || {};
+  }
+  matches(attrs) {
+    const readOnly = String(attrs.read_only || '').toLowerCase();
+    const inRecovery = String(attrs.in_recovery || '').toLowerCase();
+    switch (this.targetSessionAttrs) {
+      case 'read-write': return readOnly === 'off';
+      case 'read-only': return readOnly === 'on';
+      case 'primary': return inRecovery === 'f';
+      case 'standby': return inRecovery === 't';
+      case 'prefer-standby': return inRecovery === 't';
+      default: return true;
+    }
   }
   async sasl(mechs) {
     const list = mechs.toString().split('\0').filter(Boolean); if (!list.includes('SCRAM-SHA-256')) throw err('AUTH_ERROR', 'PostgreSQL server does not offer SCRAM-SHA-256');
@@ -55,7 +111,7 @@ class PgConnection {
   next(timeout = this.cfg.timeout) { return new Promise((resolve, reject) => { const timer = setTimeout(() => { const i = this.waiters.findIndex(w => w.resolve === wrapped); if (i >= 0) this.waiters.splice(i, 1); reject(err('TIMEOUT', 'PostgreSQL operation timed out')); }, timeout); const wrapped = p => { clearTimeout(timer); resolve(p); }; this.waiters.push({ resolve: wrapped, reject }); this.drain(); }); }
   drain() { while (this.waiters.length && this.buffer.length >= 5) { const len = this.buffer.readInt32BE(1); if (len < 4 || len > MAX_PACKET) { this.rejectAll(err('PROTOCOL_ERROR', 'PostgreSQL packet length is invalid')); return; } if (this.buffer.length < len + 1) return; const p = { type: this.buffer[0], body: this.buffer.subarray(5, len + 1) }; this.buffer = this.buffer.subarray(len + 1); this.waiters.shift().resolve(p); } }
   rejectAll(e) { while (this.waiters.length) this.waiters.shift().reject(e); }
-  async close() { if (this.socket && !this.closed) await new Promise(r => { this.socket.end(r); setTimeout(r, 100); }); }
+  async close() { const socket = this.socket; this.socket = null; this.closed = true; if (socket && !socket.destroyed) await new Promise(r => { socket.end(r); setTimeout(r, 100); }); }
   async query(sql, copyFile = null) {
     this.socket.write(packet(81, Buffer.from(`${sql}\0`))); let columns = []; let rows = []; let command = null, copy = false; const results = [];
     const finish = () => { if (command !== null || columns.length || rows.length) { const mapped = rows.map(r => Object.fromEntries(r.map((v, i) => [columns[i] || String(i), v]))); results.push({ columns, rows: mapped, command, rowCount: rows.length }); } columns = []; rows = []; command = null; };
@@ -65,10 +121,27 @@ class PgConnection {
   async sendCopy(file) { await new Promise((resolve, reject) => { const rs = createReadStream(file, { highWaterMark: 64 * 1024 }); rs.on('data', c => { rs.pause(); this.socket.write(packet(100, c), e => { if (e) reject(e); else rs.resume(); }); }); rs.on('error', reject); rs.on('end', () => { this.socket.write(packet(99, Buffer.alloc(0)), resolve); }); }); }
 }
 
-function config(service, args) { const pick = (...keys) => keys.map(k => getCred(service, k)).find(v => v !== null && v !== undefined && v !== ''); const password = pick('password', 'pg_password', 'postgres_password'); const user = pick('username', 'user', 'pg_user', 'postgres_user'); if (!password || !user) throw err('MISSING_CREDENTIAL', `PostgreSQL service '${service}' needs username and password`); return { user, password, host: args.host || pick('host', 'pg_host') || '127.0.0.1', port: Number(args.port || pick('port', 'pg_port') || 5432), database: args.database || pick('database', 'db', 'pg_database') || user, timeout: Number(args.timeout || 10000) }; }
+function config(service, args) {
+  const pick = (...keys) => keys.map(k => getCred(service, k)).find(v => v !== null && v !== undefined && v !== '');
+  const password = pick('password', 'pg_password', 'postgres_password');
+  const user = pick('username', 'user', 'pg_user', 'postgres_user');
+  if (!password || !user) throw err('MISSING_CREDENTIAL', `PostgreSQL service '${service}' needs username and password`);
+  const hostValue = args.host || pick('host', 'pg_host') || '127.0.0.1';
+  const portValue = args.port || pick('port', 'pg_port') || 5432;
+  const hosts = String(hostValue).split(',').map(v => v.trim()).filter(Boolean);
+  let ports = String(portValue).split(',').map(v => Number(v.trim()));
+  if (hosts.length === 0) throw err('CONFIG', 'at least one PostgreSQL host is required');
+  if (ports.some(v => !Number.isInteger(v) || v < 1 || v > 65535)) throw err('CONFIG', 'PostgreSQL ports must be integers between 1 and 65535');
+  if (ports.length === 1 && hosts.length > 1) ports = hosts.map(() => ports[0]);
+  if (ports.length !== hosts.length) throw err('CONFIG', 'PostgreSQL host and port lists must have the same length');
+  const target = String(args.target_session_attrs || pick('target_session_attrs', 'targetSessionAttrs') || 'any').toLowerCase();
+  if (!['any', 'read-write', 'read-only', 'primary', 'standby', 'prefer-standby'].includes(target)) throw err('CONFIG', `unsupported target_session_attrs: ${target}`);
+  return { user, password, host: hosts[0], port: ports[0], hosts, ports, targetSessionAttrs: target, database: args.database || pick('database', 'db', 'pg_database') || user, timeout: Number(args.timeout || 10000) };
+}
+
 export async function run(args) {
   if (!args.length || args.includes('--help') || args.includes('-h')) { process.stderr.write('Usage: lmconn postgres <ping|query|sql-file|copy> <service> ...\n'); return args.length ? 0 : 2; }
-  const sub = args[0], positional = []; const options = {}; for (let i = 1; i < args.length; i++) { const a = args[i]; if (a === '--host' || a === '--port' || a === '--database' || a === '--timeout') { if (!args[i + 1]) return emitFail('USAGE', `Missing value for ${a}`); options[a.slice(2)] = args[++i]; } else if (a.startsWith('--')) return emitFail('USAGE', `Unknown option: ${a}`); else positional.push(a); }
+  const sub = args[0], positional = []; const options = {}; for (let i = 1; i < args.length; i++) { const a = args[i]; if (a === '--host' || a === '--port' || a === '--database' || a === '--target-session-attrs' || a === '--timeout') { if (!args[i + 1]) return emitFail('USAGE', `Missing value for ${a}`); options[a.slice(2).replaceAll('-', '_')] = args[++i]; } else if (a.startsWith('--')) return emitFail('USAGE', `Unknown option: ${a}`); else positional.push(a); }
   const service = positional.shift(); if (!service) return emitFail('USAGE', 'Missing credential service handle'); if (sub === 'ping' && positional.length) return emitFail('USAGE', 'postgres ping takes only service'); if ((sub === 'query' || sub === 'sql-file') && positional.length !== 1) return emitFail('USAGE', `postgres ${sub} requires one argument`); if (sub === 'copy' && positional.length !== 2) return emitFail('USAGE', 'postgres copy requires table and CSV file'); if (!['ping', 'query', 'sql-file', 'copy'].includes(sub)) return emitFail('USAGE', `Unknown postgres subcommand: ${sub}`);
   let conn; try { const cfg = config(service, options); conn = new PgConnection(cfg); await conn.connect(); let result; if (sub === 'ping') result = { service, host: cfg.host, port: cfg.port, database: cfg.database, status: 'ok' }; else { const sql = sub === 'query' ? positional[0] : sub === 'sql-file' ? await readFile(positional[0], 'utf8') : copySql(positional[0]); result = await conn.query(sql, sub === 'copy' ? positional[1] : null); } emit(ok(result)); return 0; } catch (e) { return emitFail(e.code || 'POSTGRES_ERROR', e.message); } finally { await conn?.close(); }
 }

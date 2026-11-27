@@ -66,3 +66,52 @@ test('COPY sends CSV stream frames and exact NULL SQL', async () => {
 });
 
 test('error decoding is safe', () => { const e = parseError(Buffer.from('SERROR\0Mpermission denied\0Ddetail\0\0')); assert.equal(e.code, 'POSTGRES_ERROR'); assert.equal(e.message, 'permission denied'); assert.ok(!e.message.includes('password')); });
+
+function attrsPeer(inRecovery, readOnly) {
+  let phase = 0;
+  return peer(socket => socket.on('data', () => {
+    if (phase++ === 0) return socket.write(Buffer.concat([auth(), ready()]));
+    if (phase === 2) return socket.write(Buffer.concat([rowDesc(['in_recovery', 'read_only']), row([inRecovery, readOnly]), command('SELECT 1'), ready()]));
+    socket.write(Buffer.concat([command('CREATE TABLE'), ready()]));
+  }));
+}
+
+test('target_session_attrs=read-write skips a read-only host and writes to the primary', async () => {
+  const ro = await attrsPeer('t', 'on');
+  const rw = await attrsPeer('f', 'off');
+  const c = new PgConnection({ ...cfg(rw.port), hosts: ['127.0.0.1', '127.0.0.1'], ports: [ro.port, rw.port], targetSessionAttrs: 'read-write' });
+  try {
+    await c.connect();
+    assert.equal(c.cfg.port, rw.port);
+    const result = await c.query('CREATE TABLE probe (x int)');
+    assert.equal(result.command, 'CREATE TABLE');
+  } finally { await c.close(); await ro.close(); await rw.close(); }
+});
+
+test('target_session_attrs=prefer-standby prefers a standby over a primary', async () => {
+  const rw = await attrsPeer('f', 'off');
+  const standby = await attrsPeer('t', 'on');
+  const c = new PgConnection({ ...cfg(rw.port), hosts: ['127.0.0.1', '127.0.0.1'], ports: [rw.port, standby.port], targetSessionAttrs: 'prefer-standby' });
+  try {
+    await c.connect();
+    assert.equal(c.cfg.port, standby.port);
+  } finally { await c.close(); await rw.close(); await standby.close(); }
+});
+
+test('target_session_attrs=read-write fails rather than silently using a replica', async () => {
+  const ro = await attrsPeer('t', 'on');
+  const c = new PgConnection({ ...cfg(ro.port), hosts: ['127.0.0.1'], ports: [ro.port], targetSessionAttrs: 'read-write' });
+  try {
+    await assert.rejects(() => c.connect(), e => e.code === 'NO_SUITABLE_SERVER');
+  } finally { await c.close(); await ro.close(); }
+});
+
+test('multi-host connect falls through an unreachable first host', async () => {
+  const rw = await attrsPeer('f', 'off');
+  const dead = net.createServer();
+  await new Promise(r => dead.listen(0, '127.0.0.1', r));
+  const deadPort = dead.address().port;
+  await new Promise(r => dead.close(r));
+  const c = new PgConnection({ ...cfg(rw.port), hosts: ['127.0.0.1', '127.0.0.1'], ports: [deadPort, rw.port] });
+  try { await c.connect(); assert.equal(c.cfg.port, rw.port); } finally { await c.close(); await rw.close(); }
+});
