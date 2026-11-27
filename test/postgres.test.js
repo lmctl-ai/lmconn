@@ -164,3 +164,43 @@ test('direct API applies a default timeout when none is supplied', async () => {
   try { await c.connect(); const r = await c.query('SELECT 1'); assert.equal(r.rows[0].n, '1'); }
   finally { await c.close(); await p.close(); }
 });
+
+test('a failed query consumes ReadyForQuery so the next query reads its own reply', async () => {
+  let n = 0; const p = await peer(socket => socket.on('data', () => {
+    n++;
+    if (n === 1) socket.write(Buffer.concat([auth(), ready()]));
+    else if (n === 2) socket.write(Buffer.concat([pkt(69, Buffer.from('SERROR\0Mboom\0\0')), ready()]));
+    else socket.write(Buffer.concat([rowDesc(['a']), row([String(n)]), command('SELECT 1'), ready()]));
+  }));
+  const c = new PgConnection(cfg(p.port));
+  try {
+    await c.connect();
+    await assert.rejects(() => c.query('SELECT broken'), e => e.message === 'boom');
+    assert.deepEqual((await c.query('SELECT 3')).rows, [{ a: '3' }]);
+    assert.deepEqual((await c.query('SELECT 4')).rows, [{ a: '4' }]);
+  } finally { await c.close(); await p.close(); }
+});
+
+test('a timed-out query discards the connection instead of serving its late reply', async () => {
+  let n = 0; const p = await peer(socket => socket.on('data', () => {
+    if (n++ === 0) socket.write(Buffer.concat([auth(), ready()]));
+    else setTimeout(() => socket.writable && socket.write(Buffer.concat([rowDesc(['a']), row(['late']), command('SELECT 1'), ready()])), 80);
+  }));
+  const c = new PgConnection(cfg(p.port, 30));
+  try {
+    await c.connect();
+    await assert.rejects(() => c.query('SELECT slow'), e => e.code === 'TIMEOUT');
+    await new Promise(r => setTimeout(r, 120));
+    await assert.rejects(() => c.query('SELECT next'), e => e.code === 'NETWORK');
+  } finally { await c.close(); await p.close(); }
+});
+
+test('an unexpected COPY request discards the connection', async () => {
+  let n = 0; const p = await peer(socket => socket.on('data', () => { socket.write(n++ === 0 ? Buffer.concat([auth(), ready()]) : pkt(71, Buffer.alloc(12))); }));
+  const c = new PgConnection(cfg(p.port));
+  try {
+    await c.connect();
+    await assert.rejects(() => c.query('COPY t FROM STDIN'), e => e.code === 'POSTGRES_ERROR');
+    assert.equal(c.closed, true);
+  } finally { await c.close(); await p.close(); }
+});

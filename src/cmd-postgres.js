@@ -112,10 +112,21 @@ class PgConnection {
   drain() { while (this.waiters.length && this.buffer.length >= 5) { const len = this.buffer.readInt32BE(1); if (len < 4 || len > MAX_PACKET) { this.rejectAll(err('PROTOCOL_ERROR', 'PostgreSQL packet length is invalid')); return; } if (this.buffer.length < len + 1) return; const p = { type: this.buffer[0], body: this.buffer.subarray(5, len + 1) }; this.buffer = this.buffer.subarray(len + 1); this.waiters.shift().resolve(p); } }
   rejectAll(e) { while (this.waiters.length) this.waiters.shift().reject(e); }
   async close() { const socket = this.socket; this.socket = null; this.closed = true; if (socket && !socket.destroyed) await new Promise(r => { socket.end(r); setTimeout(r, 100); }); }
+  // Anything that interrupts a query before ReadyForQuery (timeout, COPY failure, protocol error) leaves
+  // unread or still-pending replies on the wire, so the connection must not be reused.
+  discard() { this.closed = true; this.socket?.destroy(); this.buffer = Buffer.alloc(0); }
   async query(sql, copySource = null) {
-    this.socket.write(packet(81, Buffer.from(`${sql}\0`))); let columns = []; let rows = []; let command = null, copy = false; const results = [];
+    if (this.closed || !this.socket) throw err('NETWORK', 'PostgreSQL connection is closed');
+    try { return await this.exchange(sql, copySource); }
+    catch (e) { if (!e.readyForQuery) this.discard(); throw e; }
+  }
+  async exchange(sql, copySource) {
+    this.socket.write(packet(81, Buffer.from(`${sql}\0`))); let columns = []; let rows = []; let command = null, copy = false; const results = []; let failure = null;
     const finish = () => { if (command !== null || columns.length || rows.length) { const mapped = rows.map(r => Object.fromEntries(r.map((v, i) => [columns[i] || String(i), v]))); results.push({ columns, rows: mapped, command, rowCount: rows.length }); } columns = []; rows = []; command = null; };
-    for (;;) { const p = await this.next(); if (p.type === 84) { let at = 2; const n = p.body.readInt16BE(0); for (let i = 0; i < n; i++) { const [name, np] = readCString(p.body, at); at = np + 18; columns.push(name); } } else if (p.type === 68) { let at = 2; const row = []; const n = p.body.readInt16BE(0); for (let i = 0; i < n; i++) { const len = p.body.readInt32BE(at); at += 4; if (len < 0) row.push(null); else { row.push(p.body.toString('utf8', at, at + len)); at += len; } } rows.push(row); } else if (p.type === 71) { copy = true; if (!copySource) throw err('POSTGRES_ERROR', 'Server requested COPY data unexpectedly'); await this.sendCopy(copySource); } else if (p.type === 67) { command = p.body.toString().replace(/\0$/, ''); finish(); } else if (p.type === 69) throw parseError(p.body); else if (p.type === 90) break; }
+    for (;;) { const p = await this.next(); if (p.type === 84) { let at = 2; const n = p.body.readInt16BE(0); for (let i = 0; i < n; i++) { const [name, np] = readCString(p.body, at); at = np + 18; columns.push(name); } } else if (p.type === 68) { let at = 2; const row = []; const n = p.body.readInt16BE(0); for (let i = 0; i < n; i++) { const len = p.body.readInt32BE(at); at += 4; if (len < 0) row.push(null); else { row.push(p.body.toString('utf8', at, at + len)); at += len; } } rows.push(row); } else if (p.type === 71) { copy = true; if (!copySource) throw err('POSTGRES_ERROR', 'Server requested COPY data unexpectedly'); await this.sendCopy(copySource); } else if (p.type === 67) { command = p.body.toString().replace(/\0$/, ''); finish(); } else if (p.type === 69) failure = parseError(p.body); else if (p.type === 90) break; }
+    // An ErrorResponse is still followed by ReadyForQuery. Throwing before consuming it would leave it
+    // in the buffer, and every later query on this connection would read the previous query's reply.
+    if (failure) { failure.readyForQuery = true; throw failure; }
     finish(); const last = results.at(-1) || { columns: [], rows: [], command: null, rowCount: 0 }; return { ...last, copy, results };
   }
   writeFrame(type, body) { return new Promise((resolve, reject) => this.socket.write(packet(type, body), e => e ? reject(e) : resolve())); }
