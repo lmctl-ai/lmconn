@@ -19,3 +19,5 @@ Multiple comma-separated hosts and ports may be supplied. The first host that ma
 lmconn postgres query my-db "update jobs set state='done' where id=$1" \
   --host 10.0.0.11,10.0.0.12 --port 5433,5433 --target-session-attrs read-write
 ```
+
+The `PgConnection` API accepts `hosts`, `ports` and `targetSessionAttrs`, streams in-memory CSV with `copyFrom(sql, Buffer|string)`, and exposes `begin()`, `commit()`, `rollback()` and `transaction(fn)`. A transaction's callback receives the same connection; any thrown error rolls the batch back.

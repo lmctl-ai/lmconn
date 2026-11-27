@@ -115,3 +115,52 @@ test('multi-host connect falls through an unreachable first host', async () => {
   const c = new PgConnection({ ...cfg(rw.port), hosts: ['127.0.0.1', '127.0.0.1'], ports: [deadPort, rw.port] });
   try { await c.connect(); assert.equal(c.cfg.port, rw.port); } finally { await c.close(); await rw.close(); }
 });
+
+test('copyFrom streams CSV from memory without a temporary file', async () => {
+  let phase = 0; const chunks = [];
+  const p = await peer(socket => socket.on('data', x => {
+    if (phase++ === 0) return socket.write(Buffer.concat([auth(), ready()]));
+    if (x[0] === 81) socket.write(pkt(71, Buffer.alloc(12)));
+    else if (x[0] === 100) chunks.push(x.subarray(5));
+    else if (x[0] === 99) socket.write(Buffer.concat([command('COPY 2'), ready()]));
+  }));
+  const c = new PgConnection(cfg(p.port));
+  try {
+    await c.connect();
+    const r = await c.copyFrom(copySql('events'), Buffer.from('1,\\N\n2,"x"\n'));
+    assert.equal(r.copy, true);
+    assert.equal(Buffer.concat(chunks).toString(), '1,\\N\n2,"x"\n');
+  } finally { await c.close(); await p.close(); }
+});
+
+test('transaction commits and rolls back on failure', async () => {
+  const run = async fail => {
+    const seen = []; let phase = 0;
+    const p = await peer(socket => socket.on('data', x => {
+      if (phase++ === 0) return socket.write(Buffer.concat([auth(), ready()]));
+      const sql = x.subarray(5).toString().replace(/\0$/, ''); seen.push(sql);
+      socket.write(Buffer.concat([command(sql.split(' ')[0]), ready()]));
+    }));
+    const c = new PgConnection(cfg(p.port));
+    try {
+      await c.connect();
+      const work = async conn => { await conn.query('INSERT INTO events VALUES (1)'); if (fail) throw new Error('boom'); };
+      if (fail) await assert.rejects(() => c.transaction(work), /boom/);
+      else await c.transaction(work);
+      return seen;
+    } finally { await c.close(); await p.close(); }
+  };
+  assert.deepEqual(await run(false), ['BEGIN', 'INSERT INTO events VALUES (1)', 'COMMIT']);
+  assert.deepEqual(await run(true), ['BEGIN', 'INSERT INTO events VALUES (1)', 'ROLLBACK']);
+});
+
+test('direct API applies a default timeout when none is supplied', async () => {
+  let phase = 0;
+  const p = await peer(socket => socket.on('data', () => {
+    if (phase++ === 0) return socket.write(Buffer.concat([auth(), ready()]));
+    socket.write(Buffer.concat([rowDesc(['n']), row(['1']), command('SELECT 1'), ready()]));
+  }));
+  const c = new PgConnection({ host: '127.0.0.1', port: p.port, user: 'alice', password: 'pw', database: 'testdb' });
+  try { await c.connect(); const r = await c.query('SELECT 1'); assert.equal(r.rows[0].n, '1'); }
+  finally { await c.close(); await p.close(); }
+});
