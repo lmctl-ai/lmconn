@@ -118,11 +118,17 @@ test('multi-host connect falls through an unreachable first host', async () => {
 
 test('copyFrom streams CSV from memory without a temporary file', async () => {
   let phase = 0; const chunks = [];
-  const p = await peer(socket => socket.on('data', x => {
+  // TCP may coalesce Query/CopyData/CopyDone into one chunk (seen on macOS/Windows runners), so split frames.
+  let buf = Buffer.alloc(0);
+  const p = await peer(socket => socket.on('data', data => {
     if (phase++ === 0) return socket.write(Buffer.concat([auth(), ready()]));
-    if (x[0] === 81) socket.write(pkt(71, Buffer.alloc(12)));
-    else if (x[0] === 100) chunks.push(x.subarray(5));
-    else if (x[0] === 99) socket.write(Buffer.concat([command('COPY 2'), ready()]));
+    buf = Buffer.concat([buf, data]);
+    while (buf.length >= 5 && buf.length >= 1 + buf.readInt32BE(1)) {
+      const len = 1 + buf.readInt32BE(1), x = buf.subarray(0, len); buf = buf.subarray(len);
+      if (x[0] === 81) socket.write(pkt(71, Buffer.alloc(12)));
+      else if (x[0] === 100) chunks.push(x.subarray(5));
+      else if (x[0] === 99) socket.write(Buffer.concat([command('COPY 2'), ready()]));
+    }
   }));
   const c = new PgConnection(cfg(p.port));
   try {
