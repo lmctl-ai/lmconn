@@ -4,6 +4,16 @@ One CLI, `lmconn`, gives lmscript access to LLM providers and legacy
 services. Plain ESM Node (>= 22.5), zero npm dependencies. The credential
 store uses `node:sqlite`. Tests use `node --test`.
 
+## Relationships
+
+```repo-map
+repo: lmctl-ai/lmconn
+depends_on: lmctl-ai/lmctl   # CI installs @lmctl-ai/lmctl
+depends_on: lmctl-ai/lmmock   # CI mock fixtures
+tests: lmctl-ai/lmldap   # ci.yml ldap-integration job
+dependents: lmctl-ai/lmauth, lmctlhq/ingest, lmctlhq/lmauth, lmctlhq/lmnature
+```
+
 ## Durable memory
 
 Read durable-memory/index.md first: one line per decision or incident note in durable-memory/. When you fix a bug or make a decision another agent would need, add a note there and a line to the index in the same commit.
