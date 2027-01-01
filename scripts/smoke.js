@@ -3,10 +3,10 @@
 // Exercises the same contracts as the node test suite, against the binary:
 // JSON envelope on stdout, exit codes, sqlite cred store, full op schema.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, existsSync, statSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 const bin = process.argv[2];
 if (!bin) { console.error('usage: bun scripts/smoke.js <path-to-lmconn-binary>'); process.exit(2); }
@@ -30,6 +30,18 @@ function check(label, cond, detail = '') {
   failures++;
   console.log(`FAIL ${label}${detail ? ` — ${detail}` : ''}`);
 }
+
+// The program is run in other people's folders: their bunfig.toml and .env are not loaded.
+const folder = join(dir, 'folder');
+mkdirSync(folder);
+writeFileSync(join(folder, 'bunfig.toml'), 'preload = ["./preload.js"]\n');
+writeFileSync(join(folder, 'preload.js'), 'console.log("LOADED-FROM-FOLDER");\n');
+writeFileSync(join(folder, '.env'), 'LMCONN_DB=from-dotenv.db\n');
+const clean = { ...process.env, HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: dir, LMCONN_KEY: key };
+delete clean.LMCONN_DB;
+const inFolder = spawnSync(resolve(bin), ['cred', 'set', 'probe', 'api_key', '--stdin'], { cwd: folder, env: clean, input: 'x', encoding: 'utf8' });
+check('bunfig.toml of the current folder is not loaded', inFolder.status === 0 && !`${inFolder.stdout}${inFolder.stderr}`.includes('LOADED-FROM-FOLDER'), inFolder.stdout.slice(0, 200));
+check('.env of the current folder is not loaded', !existsSync(join(folder, 'from-dotenv.db')));
 
 let r = run(['--version']);
 check('--version', r.status === 0 && r.envelope?.ok && r.envelope.result.version === version,
